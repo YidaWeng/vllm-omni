@@ -680,20 +680,43 @@ def _load_ltx25_native_diffusion_decoder(
     dtype: torch.dtype,
     revision: str | None,
 ) -> DistributedLTX2VideoDiffusionDecoderModel:
-    """Load canonical Native weights into the local Diffusers-compatible class."""
+    """Load canonical Native weights into the local Diffusers-compatible class.
+
+    When the Native sidecar cannot be resolved, fall back to the Diffusers
+    ``diffusion_decoder/`` weights shipped in the model repository.
+    """
     config = DistributedLTX2VideoDiffusionDecoderModel.load_config(
         model,
         subfolder=_LTX2_DIFFUSION_DECODER_SUBFOLDER,
         local_files_only=local_files_only,
         revision=revision,
     )
-    checkpoint_path = resolve_ltx_artifact(
-        model,
-        LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
-        LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
-        model_revision=revision,
-        artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
-    )
+    try:
+        checkpoint_path = resolve_ltx_artifact(
+            model,
+            LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
+            LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
+            model_revision=revision,
+            artifact_revision=LTX25_NATIVE_ARTIFACT_REVISION,
+        )
+    except FileNotFoundError as exc:
+        logger.warning(
+            "Unable to resolve native LTX-2.5 DiffVAE artifact %s/%s (%s); "
+            "falling back to the Diffusers decoder weights in %r.",
+            LTX25_NATIVE_DIFFUSION_DECODER_REPO_ID,
+            LTX25_NATIVE_DIFFUSION_DECODER_FILENAME,
+            exc,
+            _LTX2_DIFFUSION_DECODER_SUBFOLDER,
+        )
+        return _load_component(
+            DistributedLTX2VideoDiffusionDecoderModel,
+            model,
+            _LTX2_DIFFUSION_DECODER_SUBFOLDER,
+            local_files_only=local_files_only,
+            dtype=dtype,
+            revision=revision,
+            prefetch_list=(_LTX2_DIFFUSION_DECODER_SUBFOLDER,),
+        )
     decoder = DistributedLTX2VideoDiffusionDecoderModel.from_ltx25_native_checkpoint(
         checkpoint_path,
         config,

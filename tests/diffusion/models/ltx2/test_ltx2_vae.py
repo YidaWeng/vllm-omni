@@ -464,6 +464,103 @@ class TestLTXDiffusionDecoder:
                 {"decoder.det_stages.0.0.attn.qkv.weight": torch.ones(5, 2)}
             )
 
+    def test_native_diffusion_decoder_prefers_native_artifact(self, monkeypatch):
+        from vllm_omni.diffusion.models.ltx2 import ltx2_components
+
+        calls = []
+
+        class FakeDecoder:
+            @classmethod
+            def load_config(cls, *_args, **_kwargs):
+                calls.append("load_config")
+                return {}
+
+            @classmethod
+            def from_ltx25_native_checkpoint(cls, checkpoint_path, config, dtype):
+                calls.append(("native", checkpoint_path, config, dtype))
+                return cls()
+
+            @classmethod
+            def from_pretrained(cls, *_args, **_kwargs):
+                raise AssertionError("native resolution must not load Diffusers weights")
+
+            def init_distributed(self):
+                calls.append("init_distributed")
+
+        monkeypatch.setattr(ltx2_components, "DistributedLTX2VideoDiffusionDecoderModel", FakeDecoder)
+        monkeypatch.setattr(ltx2_components, "resolve_ltx_artifact", lambda *_args, **_kwargs: "native.safetensors")
+
+        decoder = ltx2_components._load_ltx25_native_diffusion_decoder(
+            "model", local_files_only=True, dtype=torch.bfloat16, revision=None
+        )
+
+        assert isinstance(decoder, FakeDecoder)
+        assert calls == ["load_config", ("native", "native.safetensors", {}, torch.bfloat16), "init_distributed"]
+
+    def test_native_diffusion_decoder_falls_back_to_diffusers_weights(self, monkeypatch, caplog):
+        from vllm_omni.diffusion.models.ltx2 import ltx2_components
+
+        calls = []
+        sentinel = object()
+
+        class FakeDecoder:
+            @classmethod
+            def load_config(cls, *_args, **_kwargs):
+                return {}
+
+            @classmethod
+            def from_pretrained(cls, *args, **kwargs):
+                calls.append((args, kwargs))
+                return sentinel
+
+            def init_distributed(self):
+                raise AssertionError("from_pretrained owns distributed initialization")
+
+        def missing_native_artifact(*_args, **_kwargs):
+            raise FileNotFoundError("Unable to resolve LTX artifact")
+
+        monkeypatch.setattr(ltx2_components, "DistributedLTX2VideoDiffusionDecoderModel", FakeDecoder)
+        monkeypatch.setattr(ltx2_components, "resolve_ltx_artifact", missing_native_artifact)
+
+        with caplog.at_level("WARNING", logger=ltx2_components.logger.name):
+            decoder = ltx2_components._load_ltx25_native_diffusion_decoder(
+                "Lightricks/LTX-2.5-Diffusers",
+                local_files_only=False,
+                dtype=torch.bfloat16,
+                revision="abc123",
+            )
+
+        assert decoder is sentinel
+        assert len(calls) == 1
+        args, kwargs = calls[0]
+        assert args == ("Lightricks/LTX-2.5-Diffusers",)
+        assert kwargs == {
+            "subfolder": "diffusion_decoder",
+            "local_files_only": False,
+            "revision": "abc123",
+            "torch_dtype": torch.bfloat16,
+        }
+        assert "falling back" in caplog.text.lower()
+
+    def test_native_diffusion_decoder_propagates_unexpected_resolution_errors(self, monkeypatch):
+        from vllm_omni.diffusion.models.ltx2 import ltx2_components
+
+        class FakeDecoder:
+            @classmethod
+            def load_config(cls, *_args, **_kwargs):
+                return {}
+
+        def fail_resolution(*_args, **_kwargs):
+            raise RuntimeError("unexpected resolution failure")
+
+        monkeypatch.setattr(ltx2_components, "DistributedLTX2VideoDiffusionDecoderModel", FakeDecoder)
+        monkeypatch.setattr(ltx2_components, "resolve_ltx_artifact", fail_resolution)
+
+        with pytest.raises(RuntimeError, match="unexpected resolution failure"):
+            ltx2_components._load_ltx25_native_diffusion_decoder(
+                "model", local_files_only=True, dtype=torch.bfloat16, revision=None
+            )
+
     def test_decode_uses_diffusion_decoder_without_conv_vae_conditioning(self):
         from vllm_omni.diffusion.models.ltx2.pipeline_ltx2 import LTX2Pipeline
 
